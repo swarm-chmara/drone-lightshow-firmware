@@ -1,0 +1,12 @@
+# build output
+build/
+*.elf
+*.bin
+*.hex
+*.map
+# editors
+.vscode/
+.idea/
+# secrets: keys never go to the repository!
+*.key
+keys/
