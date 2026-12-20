@@ -3,18 +3,11 @@
 void setUp(void) {}
 void tearDown(void) {}
 
-static void test_tool(void)
-{
-	TEST_ASSERT_EQUAL_INT(10, 5+5);
-}
+static void test_tool(void) { TEST_ASSERT_EQUAL_INT(10, 5 + 5); }
 
 int main(void)
 {
-	UNITY_BEGIN();
-	RUN_TEST(test_tool);
-	return UNITY_END();
+    UNITY_BEGIN();
+    RUN_TEST(test_tool);
+    return UNITY_END();
 }
-
-
-
-
