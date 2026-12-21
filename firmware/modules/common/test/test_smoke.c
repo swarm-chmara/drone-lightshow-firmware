@@ -3,7 +3,7 @@
 void setUp(void) {}
 void tearDown(void) {}
 
-static void test_tool(void) { TEST_ASSERT_EQUAL_INT(10, 5 + 5); }
+static void test_tool(void) { TEST_ASSERT_EQUAL_INT(11, 5 + 5); }
 
 int main(void)
 {
