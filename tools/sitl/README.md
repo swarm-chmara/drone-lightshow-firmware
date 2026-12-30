@@ -6,6 +6,10 @@ moment. It compares the two ways of streaming targets with
 `SET_POSITION_TARGET_GLOBAL_INT` that the drone board can use later:
 position only, and position with velocity.
 
+Stage 2 (`run.sh failsafe`) measures how the autopilot reacts to failures in
+the same simulator: see [FAILSAFES.md](FAILSAFES.md). Both stages run SITL with
+the flight controller's parameter file, `config/ardupilot/chmara-copter.parm`.
+
 ## Quick start
 
 ```sh
@@ -21,15 +25,19 @@ installed globally. The Python packages, pinned in `requirements.txt`, go to
 next to the repository, outside of it.
 
 Exit code: 0 at least one variant meets the criterion, 1 none does, 2 wrong
-arguments, 3 the setup failed (venv, packages, unit tests or SITL download; the
-message says which), 4 a flight failed (reason in `meta.json` and `sitl.log`
-of that variant).
+arguments, 3 the setup failed (venv, packages, unit tests, SITL download or a
+parameter file; the message says which), 4 a flight failed (reason in
+`meta.json` and `sitl.log` of that variant).
 
 Unit tests (also run by `run.sh` before flying and by the `sitl-tools` CI job):
 
 ```sh
 tools/sitl/.venv/bin/python -m unittest discover -s tools/sitl/tests -t tools/sitl
 ```
+
+For one file add `-p test_parm.py`. Keep `-t tools/sitl`: from the repository
+root a bare `import config` would find the `config/` directory instead of
+`tools/sitl/config.py`.
 
 ## ArduPilot version
 
@@ -86,12 +94,17 @@ tools/sitl/run.sh --sitl-binary ../ardupilot/build/sitl/bin/arducopter \
 For each variant a fresh SITL starts in its own directory (EEPROM, DataFlash
 logs), with `--model + --defaults copter.parm` as `sim_vehicle.py -f quad`
 does, at ArduPilot's default SITL location (CMAC, Australia; kept until the
-flying site is known). Then `fly.py`:
+flying site is known). Two more parameter files follow `copter.parm`: the
+flight controller's `config/ardupilot/chmara-copter.parm` and
+`sitl-overrides.parm`, which changes only what SITL cannot represent (its 3S
+pack, the test geofence; see [FAILSAFES.md](FAILSAFES.md)). Then `fly.py`:
 
 1. connects to TCP 5760 as sysid 245, compid 191 (onboard computer, the
    identity the drone board will use too) and sends a heartbeat every second
    from the same loop that streams the setpoints;
-2. checks the version and asks for `GLOBAL_POSITION_INT` at 50 Hz;
+2. checks the version, reads every parameter of the two files back from the
+   autopilot (a misspelt name stops the run) and asks for
+   `GLOBAL_POSITION_INT` at 50 Hz;
 3. waits for the end of the autopilot boot, then sets GUIDED and arms,
    retrying until the copter is ready (about 45 s after start, when the EKF
    uses GPS);
@@ -183,10 +196,13 @@ Samples: 3150 per variant, largest gap 20 ms. Setpoints at most 1.9 ms late.
 
 ## Things to know for the next stages
 
-- **SITL exits when the client on SERIAL0 (TCP 5760) disconnects.** A stage 2
-  test that kills the controlling script must keep another client on 5760
-  (for example a passive logger) and connect the script to SERIAL1 (TCP 5762)
-  or SERIAL2 (TCP 5763).
+- **SITL keeps running when a client disconnects.** It boots only after a
+  client has connected to SERIAL0 (TCP 5760); after that a client on SERIAL0 or
+  SERIAL1 (TCP 5762) may disconnect and connect again. (An earlier version of
+  this note said that SITL exits when the SERIAL0 client disconnects: that is
+  true only for Cygwin builds, `AP_HAL_SITL/UARTDriver.cpp`; the "Exitting" in
+  the logs came from our own SIGTERM. Checked by experiment on 2026-12-30.)
+  Stage 2 keeps an observer on SERIAL0 and the board on SERIAL1.
 - **A mode set during the boot does not stay.** In every run a GUIDED
   accepted in the first seconds was replaced by STABILIZE when the heartbeat's
   `system_status` changed from BOOT to STANDBY. In one early run arming then
@@ -201,13 +217,12 @@ Samples: 3150 per variant, largest gap 20 ms. Setpoints at most 1.9 ms late.
   acceleration (v²/R = 0.9 m/s²) that the controller has to produce from a
   position error. Feeding the acceleration could reduce it; this was not
   tested.
-- **When setpoints stop.** From the 4.7.3 source, not yet tested: with
-  position and velocity, the autopilot moves the target along the last
-  velocity between setpoints (`AC_PosControl::input_pos_vel_accel_NE_m`). It
-  sets the velocity to zero only after `GUID_TIMEOUT` (3 s by default;
-  `ModeGuided::posvelaccel_control_run`). So if the stream stops in `posvel`,
-  the copter may fly on for about 3 s (up to 9 m at 3 m/s) before it stops.
-  In `pos` it stops at the last point. Stage 2 b) should measure this.
+- **When setpoints stop.** With position and velocity, the autopilot moves
+  the target along the last velocity between setpoints
+  (`AC_PosControl::input_pos_vel_accel_NE_m`) and sets the velocity to zero
+  only after `GUID_TIMEOUT` (3 s by default;
+  `ModeGuided::posvelaccel_control_run`). In `pos` the copter stops at the
+  last point. Measured in stage 2 b), see [FAILSAFES.md](FAILSAFES.md).
 - **The flight controller build has fewer features than SITL.** The 4.7.3
   `SpeedyBeeF405AIO` build (1 MB flash) lists the fence and MAVLink signing as
   enabled and Lua scripting as disabled (`features.txt` next to the firmware).
@@ -220,9 +235,9 @@ Samples: 3150 per variant, largest gap 20 ms. Setpoints at most 1.9 ms late.
   sysid may send RC override and manual control
   (`GCS_MAVLINK::handle_heartbeat`, `handle_rc_channels_override`,
   `handle_manual_control`). The failsafe starts counting after the first such
-  heartbeat (`Copter::failsafe_gcs_check`). Stage 2 sets it to 245, so a
-  ground station with sysid 255 can neither hide a dead drone board nor use
-  RC override.
+  heartbeat (`Copter::failsafe_gcs_check`). The parameter file
+  (`config/ardupilot/chmara-copter.parm`) sets it to 245, so a ground station
+  with sysid 255 can neither hide a dead drone board nor use RC override.
 - On the SpeedyBee F405 AIO, SERIAL1 is wired to the Wi-Fi module and cannot
   be used. SERIAL4 (UART4) is free for a MAVLink link to our board. Source:
   the board's README in the ArduPilot repository.
@@ -230,7 +245,8 @@ Samples: 3150 per variant, largest gap 20 ms. Setpoints at most 1.9 ms late.
   17.03 E (2026-12-30, by changing `home`) gave errors within 1 cm of CMAC
   (`posvel` 0.574 m, `pos` 3.888 m).
   Set `home` to the flying site once it is known, so that a polygon fence
-  (stage 2 e) and the show origin (stage 7) are tested with real coordinates.
+  and the show origin (stage 7) are tested with real coordinates; stage 2 e)
+  uses a circle around home, which needs no site.
 
 ## Files
 
@@ -239,13 +255,16 @@ Samples: 3150 per variant, largest gap 20 ms. Setpoints at most 1.9 ms late.
 | `run.sh` | the one command: venv, tests, SITL download, flights, analysis |
 | `config.py` | pinned version and hashes, SITL settings, thresholds (`ASSUMPTION`) |
 | `fetch_sitl.py` | downloads and verifies the SITL binary and its defaults |
-| `trajectory.py` | reference trajectory (pure math) |
+| `parm.py` | reads `.parm` files strictly, compares them with the autopilot |
+| `sitl-overrides.parm` | SITL-only changes to the controller's parameter file |
+| `trajectory.py` | reference trajectory and the stage 2 runaway (pure math) |
 | `geo.py` | metres ↔ latitude/longitude, the same model as ArduPilot |
 | `sitl.py` | starts and stops one SITL process |
-| `vehicle.py` | MAVLink link: commands with ACK, heartbeat, vehicle clock |
+| `vehicle.py` | MAVLink link: commands with ACK, parameters, heartbeat, vehicle clock |
 | `fly.py` | flies the variants and records them |
 | `analyze.py` | error at the same vehicle time, summary, verdict |
 | `plot.py` | the figure (`tracking.png`) |
+| `board.py`, `failsafe.py`, `observer.py`, `scenarios.py`, `failsafe_*.py` | stage 2, see [FAILSAFES.md](FAILSAFES.md) |
 | `tests/` | unit tests (`unittest`, no extra packages) |
 
 Output of a run, in `results/<time>/` (ignored by git):
