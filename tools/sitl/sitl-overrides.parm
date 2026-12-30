@@ -1,0 +1,13 @@
+# SITL only: never upload to the flight controller.
+# Loaded after config/ardupilot/chmara-copter.parm; changes only what SITL cannot
+# represent. tests/test_parm.py keeps the two files consistent.
+
+# SITL's default "+" frame flies on a 3S pack (SIM_Frame.h: maxVoltage 4.2 * 3) and
+# its thrust follows the voltage, so a 4S pack would change the stage 1 dynamics.
+# Same thresholds per cell as the controller file (3.5 and 3.3 V), for 3 cells.
+BATT_LOW_VOLT 10.5
+BATT_CRT_VOLT 9.9
+
+# Test geometry: the stage 1 circle reaches 20 m from home. The show value depends
+# on the site.
+FENCE_RADIUS 30

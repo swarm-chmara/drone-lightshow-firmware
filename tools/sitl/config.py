@@ -32,6 +32,13 @@ VARIANTS = {
 
 SITL_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SITL_DIR.parents[1]
+# Parameters for the flight controller, and what SITL changes on top of them.
+CONTROLLER_PARM = REPO_ROOT / "config" / "ardupilot" / "chmara-copter.parm"
+SITL_OVERRIDES_PARM = SITL_DIR / "sitl-overrides.parm"
+# Cells of our pack (LiPo 4S 650 mAh, project assumption) and of SITL's default
+# "+" frame (SIM_Frame.h, Copter-4.7.3: maxVoltage 4.2 * 3).
+PACK_CELLS = 4
+SITL_PACK_CELLS = 3
 
 
 @dataclass(frozen=True)
@@ -75,10 +82,17 @@ class SitlSettings:
     # ArduPilot's default SITL location "CMAC" (Tools/autotest/locations.txt),
     # kept until the flying site is known (decided on 2026-12-30).
     home: str = "-35.363261,149.165230,584,353"
+    # Loaded after copter.parm, in this order (later files win).
+    param_files: tuple = (CONTROLLER_PARM, SITL_OVERRIDES_PARM)
 
     @property
     def port(self) -> int:
+        """SERIAL0, TCP; SITL does not boot before a client connects here."""
         return 5760 + 10 * self.instance
+
+    @property
+    def serial1_port(self) -> int:
+        return 5762 + 10 * self.instance
 
 
 @dataclass(frozen=True)
@@ -124,12 +138,55 @@ class Acceptance:
 
 
 @dataclass(frozen=True)
+class FailsafeSettings:
+    """Stage 2: failures injected into a flight, and how the reaction is measured."""
+
+    # The observer on SERIAL0 never sends a heartbeat. Its sysid is neither 255
+    # (a default ground station) nor 245 (the board); 25 = MAV_COMP_ID_USER1.
+    observer_sysid: int = 250
+    observer_compid: int = 25
+    # Telemetry the observer asks for, Hz. HEARTBEAT gives mode and arming state.
+    # ASSUMPTION: 10 Hz resolves a reaction to 0.1 s; positions as in stage 1.
+    telemetry_hz: tuple = (("HEARTBEAT", 10), ("GLOBAL_POSITION_INT", 50), ("SIM_STATE", 50),
+                           ("EXTENDED_SYS_STATE", 10), ("POSITION_TARGET_LOCAL_NED", 10),
+                           ("SYS_STATUS", 2), ("GPS_RAW_INT", 5))
+    # ASSUMPTION: the board's own faults (b, e, f) start at this trajectory time:
+    # mid-circle at full speed (3 m/s), the worst case for drift.
+    fault_at_s: float = 30.0
+    # ASSUMPTION: b) and e) watch this long before the board lands by itself;
+    # longer than GUID_TIMEOUT (3 s) and FS_GCS_TIMEOUT (5 s) together.
+    observe_s: float = 20.0
+    # The vehicle is airborne when armed and at least this high above home.
+    airborne_alt_m: float = 1.0
+    # Measured on 2026-12-30: the first setpoint comes 8.0 s after airborne,
+    # the board's own LAND 71 s after airborne.
+    # ASSUMPTION: the observer injects c) and d) this long after airborne, at
+    # about trajectory time 30 s.
+    sim_fault_after_airborne_s: float = 38.0
+    # a) kills the board `kills` times, once in each equal part of the window
+    # after airborne. ASSUMPTION: 68 s covers the climb, the hover and the whole
+    # trajectory, and ends 3 s before the board would land by itself.
+    kills: int = 10
+    kill_window_s: float = 68.0
+    # c) SITL's pack drops from 12.6 V to below BATT_LOW_VOLT (10.5 V in SITL)
+    # but stays above BATT_CRT_VOLT (9.9 V): the low-battery failsafe alone.
+    battery_low_v: float = 10.4
+    # ASSUMPTION: a touchdown at most this fast is a landing, not a fall
+    # (LAND descends at LAND_SPD_MS, 0.5 m/s by default).
+    landing_max_speed_mps: float = 1.0
+    # ASSUMPTION: limits of one run, for a 20-core desktop.
+    run_timeout_s: float = 360.0  # from the SITL start
+    after_disarm_s: float = 10.0  # wait for the touchdown and the board to exit
+
+
+@dataclass(frozen=True)
 class Config:
     ardupilot: ArduPilotPin = field(default_factory=ArduPilotPin)
     sitl: SitlSettings = field(default_factory=SitlSettings)
     flight: FlightSettings = field(default_factory=FlightSettings)
     trajectory: CircleTrajectory = field(default_factory=CircleTrajectory)
     acceptance: Acceptance = field(default_factory=Acceptance)
+    failsafe: FailsafeSettings = field(default_factory=FailsafeSettings)
 
 
 CONFIG = Config()
