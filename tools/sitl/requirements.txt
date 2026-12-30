@@ -1,0 +1,17 @@
+# Python packages for tools/sitl, all versions pinned (pip freeze, Python 3.12).
+# Installed into tools/sitl/.venv by run.sh.
+pymavlink==2.4.50
+matplotlib==3.11.2
+# dependencies of the two above
+contourpy==1.4.0
+cycler==0.12.1
+fastcrc==0.5.0
+fonttools==4.69.1
+kiwisolver==1.5.1
+lxml==6.2.1
+numpy==2.6.0
+packaging==26.4
+pillow==13.0.0
+pyparsing==3.3.4
+python-dateutil==4.0.0
+tzdata==2026.6

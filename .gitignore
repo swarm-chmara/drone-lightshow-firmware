@@ -10,3 +10,8 @@ build/
 # secrets: keys never go to the repository!
 *.key
 keys/
+# python (tools/)
+__pycache__/
+# SITL tests: venv and results (CSV, plots, logs)
+tools/sitl/.venv/
+tools/sitl/results/

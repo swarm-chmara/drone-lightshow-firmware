@@ -1,0 +1,49 @@
+# CHMARA: ArduCopter 4.7.3 parameters for the flight controller (SpeedyBee F405 AIO).
+# SITL loads this file too (tools/sitl), then checks that every value is in effect.
+# Upload to the controller, e.g. MAVProxy: param load chmara-copter.parm
+# Format: NAME VALUE. Comments only on their own lines (Mission Planner was not checked).
+# Sources: the Copter-4.7.3 source (file names below) and ardupilot.org pages.
+# ASSUMPTION = temporary value, to be reviewed.
+
+# --- GCS failsafe: our drone board is the "ground station" ---
+# Only heartbeats from this sysid keep the GCS failsafe from triggering
+# (GCS_MAVLINK::handle_heartbeat). The board is sysid 245 (decided 2026-12-30).
+MAV_GCS_SYSID 245
+# 5 = Land after FS_GCS_TIMEOUT s without such a heartbeat (Copter::failsafe_gcs_on_event).
+FS_GCS_ENABLE 5
+FS_GCS_TIMEOUT 5
+# 16 = default: only pilot-controlled modes continue; nothing changes in GUIDED.
+FS_OPTIONS 16
+
+# --- Position estimate lost (e.g. GPS) ---
+# 1 = Land if the mode needs a position (default, ekf_check.cpp).
+FS_EKF_ACTION 1
+# Dead reckoning: 1 = Land; the default 2 = RTL would make many drones cross paths.
+FS_DR_ENABLE 1
+
+# --- Battery: 4S LiPo, judged by voltage only (LED current may bypass the sensor) ---
+# Both actions default to 0 = warning only (AP_BattMonitor_Params.cpp). 1 = Land.
+BATT_FS_LOW_ACT 1
+BATT_FS_CRT_ACT 1
+# ASSUMPTION: 3.5 V/cell (the default 10.5 V is for 3S, wiki "Battery Failsafe")
+# and 3.3 V/cell (minimum LiPo voltage, wiki "Setting up for Tuning").
+# Measure the sag of the 650 mAh pack under load before relying on them.
+BATT_LOW_VOLT 14.0
+BATT_CRT_VOLT 13.2
+# Defaults, written out: 10 s below a threshold, raw voltage, no mAh triggers.
+BATT_LOW_TIMER 10
+BATT_FS_VOLTSRC 0
+BATT_LOW_MAH 0
+BATT_CRT_MAH 0
+
+# --- Geofence (AC_Fence.cpp, Copter fence.cpp) ---
+FENCE_ENABLE 1
+# 3 = maximum altitude + circle around home. Add the polygon (7) once the site is known.
+FENCE_TYPE 3
+# 2 = always Land (RTL of many drones would cross paths).
+FENCE_ACTION 2
+# ASSUMPTION until the site is known. The circle is centred on each drone's own
+# home, so it must cover the whole show area from the farthest takeoff point.
+FENCE_ALT_MAX 50
+FENCE_RADIUS 100
+FENCE_MARGIN 2
