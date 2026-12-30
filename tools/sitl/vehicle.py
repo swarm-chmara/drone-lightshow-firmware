@@ -2,9 +2,12 @@
 
 Everything runs in one thread. The caller drives the link with pump(), which
 reads messages, keeps the vehicle state and sends our heartbeat when due, so
-the heartbeat stops whenever the loop that streams setpoints stops.
+the heartbeat stops whenever the loop that streams setpoints stops. A passive
+link (heartbeat_period_s=None) never sends a heartbeat: an observer that must
+not look like a ground station to the GCS failsafe.
 """
 
+import math
 import os
 import time
 from collections import deque
@@ -13,6 +16,11 @@ os.environ.setdefault("MAVLINK20", "1")  # before pymavlink is imported
 from pymavlink import mavutil  # noqa: E402
 
 MAV = mavutil.mavlink
+
+
+def mode_name(mode):
+    """ArduCopter flight mode number -> name (GUIDED, LAND, ...)."""
+    return mavutil.mode_mapping_acm.get(mode, str(mode))
 
 
 class VehicleClock:
@@ -55,8 +63,8 @@ class Vehicle:
         self.conn.handle_eof = self.conn.handle_disconnect = self._disconnected
         self.target = (0, 0)
         self.clock = VehicleClock()
-        self.heartbeat_period_s = heartbeat_period_s
-        self._next_heartbeat = 0.0
+        self.heartbeat_period_s = heartbeat_period_s  # None: never send a heartbeat
+        self._next_heartbeat = 0.0 if heartbeat_period_s else math.inf
         self.mode = None
         self.armed = False
         self.system_status = None  # MAV_STATE of the autopilot
@@ -64,7 +72,9 @@ class Vehicle:
         self.home = None  # last HOME_POSITION
         self.version = None  # AUTOPILOT_VERSION
         self.acks = {}  # command id -> last COMMAND_ACK result
+        self.params = {}  # name -> value of the last PARAM_VALUE
         self.bad_data = 0
+        self.on_message = None  # callback(msg, local_s): every valid message received
         self.on_position = None  # callback(msg, local_s)
         self.on_event = None  # callback(text, local_s): STATUSTEXT and state changes
         self.liveness = None  # callable that raises when the vehicle is gone
@@ -111,6 +121,8 @@ class Vehicle:
         if kind == "BAD_DATA":
             self.bad_data += 1
             return
+        if self.on_message:
+            self.on_message(msg, local_s)
         if msg.get_srcSystem() == self.conn.source_system:
             return
         if kind == "HEARTBEAT":
@@ -118,7 +130,7 @@ class Vehicle:
                 self.target = (msg.get_srcSystem(), msg.get_srcComponent())
                 state = (msg.custom_mode, bool(msg.base_mode & MAV.MAV_MODE_FLAG_SAFETY_ARMED))
                 if state != (self.mode, self.armed) and self.on_event:
-                    name = mavutil.mode_mapping_acm.get(state[0], str(state[0]))
+                    name = mode_name(state[0])
                     self.on_event(f"mode {name}, {'armed' if state[1] else 'disarmed'}", local_s)
                 self.mode, self.armed = state
                 self.system_status = msg.system_status
@@ -133,6 +145,8 @@ class Vehicle:
             self.home = msg
         elif kind == "AUTOPILOT_VERSION":
             self.version = msg
+        elif kind == "PARAM_VALUE":
+            self.params[msg.param_id] = msg.param_value
         elif kind == "STATUSTEXT" and self.on_event:
             self.on_event("FC: " + msg.text, local_s)
 
@@ -165,8 +179,33 @@ class Vehicle:
     def arm(self, timeout_s):
         return self.command(MAV.MAV_CMD_COMPONENT_ARM_DISARM, [1], timeout_s)
 
+    def force_disarm(self, timeout_s):
+        """Stops the motors even in flight: param2 21196 skips the disarm checks
+        (GCS_MAVLINK::handle_command_component_arm_disarm, Copter-4.7.3)."""
+        return self.command(MAV.MAV_CMD_COMPONENT_ARM_DISARM, [0, 21196], timeout_s)
+
     def takeoff(self, alt_m, timeout_s):
         return self.command(MAV.MAV_CMD_NAV_TAKEOFF, [0, 0, 0, 0, 0, 0, alt_m], timeout_s)
+
+    def _param_reply(self, name, timeout_s):
+        try:
+            self.wait(lambda: name in self.params, timeout_s, f"PARAM_VALUE {name}")
+        except TimeoutError:
+            return None
+        return self.params[name]
+
+    def get_param(self, name, timeout_s):
+        """Returns the value, or None when the vehicle does not answer (unknown name)."""
+        self.params.pop(name, None)
+        self.conn.mav.param_request_read_send(*self.target, name.encode(), -1)
+        return self._param_reply(name, timeout_s)
+
+    def set_param(self, name, value, timeout_s):
+        """Returns the value the vehicle reports after the change, or None."""
+        self.params.pop(name, None)
+        self.conn.mav.param_set_send(*self.target, name.encode(), float(value),
+                                     MAV.MAV_PARAM_TYPE_REAL32)
+        return self._param_reply(name, timeout_s)
 
     def send_position_target(self, time_boot_ms, frame, type_mask, lat_e7, lon_e7, alt_m, vel_ned):
         self.conn.mav.set_position_target_global_int_send(

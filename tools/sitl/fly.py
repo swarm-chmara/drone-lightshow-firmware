@@ -8,13 +8,15 @@ point, LAND, wait for disarm. Every GLOBAL_POSITION_INT (50 Hz) is stored;
 analyze.py then computes the 3D error at each time_boot_ms.
 
 Variants: pos (type_mask 3576, position only), posvel (3520, position and
-velocity). Normally started through run.sh, which prepares the venv.
+velocity). SITL loads the flight controller's parameter file and the SITL
+overrides (config.SitlSettings.param_files); every value is read back from the
+autopilot before arming. Normally started through run.sh, which prepares the venv.
 
 Usage:
   fly.py [--variants pos posvel] [--out DIR] [--sitl-dir DIR]
          [--sitl-binary FILE --sitl-defaults FILE]
 Exit code: 0 criterion met, 1 criterion not met, 2 wrong arguments,
-3 the SITL download failed, 4 a flight failed.
+3 the SITL download or a parameter file failed, 4 a flight failed.
 """
 
 import argparse
@@ -24,7 +26,7 @@ import datetime as dt
 import json
 import sys
 import time
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
 import analyze
@@ -32,8 +34,10 @@ from config import (CONFIG, COPTER_MODE_GUIDED, COPTER_MODE_LAND, FRAME_GLOBAL_R
                     SITL_DIR, VARIANTS)
 from fetch_sitl import FetchError, ensure_sitl
 from geo import LocalFrame
+from parm import ParmError, check_params, merge, read_parm
 from sitl import Sitl, SitlError
-from vehicle import MAV, Vehicle
+from trajectory import Runaway
+from vehicle import MAV, Vehicle, mode_name
 
 POSITION_FIELDS = ["time_boot_ms", "local_s", "lat_e7", "lon_e7", "relative_alt_mm",
                    "vx_cms", "vy_cms", "vz_cms"]
@@ -45,10 +49,29 @@ class FlightError(RuntimeError):
     pass
 
 
-class Recorder:
-    """Writes one flight to CSV while it happens and collects events for meta.json."""
+# Stage 2: ways the board misbehaves on purpose (board.py --fault).
+FAULTS = ("stop", "runaway", "disarm")
 
-    def __init__(self, out_dir, label):
+
+@dataclass(frozen=True)
+class Fault:
+    """From trajectory time at_s on: "stop" sends no more setpoints but keeps the
+    heartbeat, "runaway" leaves the circle on a straight line, "disarm" stops the
+    motors in flight. The stream then ends at at_s + observe_s."""
+
+    kind: str
+    at_s: float
+    observe_s: float
+
+
+class Recorder:
+    """Writes one flight to CSV while it happens and collects events for meta.json.
+
+    live_events: also append every event to events.jsonl at once, so that a
+    process killed with SIGKILL (stage 2 a) still leaves its timeline behind.
+    """
+
+    def __init__(self, out_dir, label, live_events=False):
         self.label = label
         self.t_start = time.monotonic()
         self._files = []
@@ -56,6 +79,9 @@ class Recorder:
         self.setpoints = self._writer(out_dir / "setpoints.csv", SETPOINT_FIELDS)
         self.events = []
         self.vehicle = None
+        self._live = open(out_dir / "events.jsonl", "w") if live_events else None
+        if self._live:
+            self._files.append(self._live)
 
     def _writer(self, path, fields):
         f = open(path, "w", newline="")
@@ -72,12 +98,17 @@ class Recorder:
         self.positions.writerow([m.time_boot_ms, f"{local_s - self.t_start:.4f}", m.lat, m.lon,
                                  m.relative_alt, m.vx, m.vy, m.vz])
 
-    def event(self, text, local_s=None):
+    def event(self, text, local_s=None, **fields):
+        """fields: machine-readable details, e.g. kind="t0" (read by the analysis)."""
         local_s = time.monotonic() if local_s is None else local_s
         clock = self.vehicle.clock if self.vehicle else None
         vehicle_ms = round(clock.now_ms(local_s)) if clock and clock.synced else None
-        self.events.append({"local_s": round(local_s - self.t_start, 3),
-                            "vehicle_ms": vehicle_ms, "text": text})
+        entry = {"local_s": round(local_s - self.t_start, 3), "vehicle_ms": vehicle_ms,
+                 "text": text, **fields}
+        self.events.append(entry)
+        if self._live:
+            self._live.write(json.dumps(entry) + "\n")
+            self._live.flush()
         print(f"[{self.label} {local_s - self.t_start:7.2f}s] {text}", flush=True)
 
 
@@ -104,11 +135,29 @@ def check_version(vehicle, pin, timeout_s):
     return f"{got[0]}.{got[1]}.{got[2]} ({custom})"
 
 
-def fly(vehicle, rec, type_mask, cfg, meta):
+def read_param_files(paths):
+    """The values SITL must end up with: the files merged, later files winning."""
+    return merge(*(read_parm(p) for p in paths))
+
+
+def check_vehicle_params(vehicle, expected, timeout_s):
+    problems = check_params(expected, lambda name: vehicle.get_param(name, timeout_s))
+    if problems:
+        raise FlightError("parameters not as in the files: " + "; ".join(problems))
+
+
+def prepare(vehicle, rec, cfg, meta, expected_params=None):
+    """Checks, GUIDED, arming, takeoff and hover; returns the east/north frame at home.
+
+    expected_params None: someone else has checked the parameters (failsafe.py).
+    """
     f, traj = cfg.flight, cfg.trajectory
     ack_s = f.command_ack_timeout_s
     meta["reported_version"] = check_version(vehicle, cfg.ardupilot, ack_s)
     rec.event(f"ArduCopter {meta['reported_version']}")
+    if expected_params is not None:
+        check_vehicle_params(vehicle, expected_params, ack_s)
+        rec.event(f"{len(expected_params)} parameters as in the files")
     if vehicle.set_message_rate(MAV.MAVLINK_MSG_ID_GLOBAL_POSITION_INT, f.position_rate_hz,
                                 ack_s) != MAV.MAV_RESULT_ACCEPTED:
         raise FlightError("GLOBAL_POSITION_INT stream refused")
@@ -149,50 +198,108 @@ def fly(vehicle, rec, type_mask, cfg, meta):
     east, north = frame.to_en(p.lat, p.lon)
     up = p.relative_alt / 1000 - traj.alt_base_m
     meta["start_offset_m"] = [round(east, 3), round(north, 3), round(up, 3)]
+    return frame
 
+
+def stream(vehicle, rec, type_mask, cfg, frame, meta, fault=None, allow_failsafe=False):
+    """Streams the setpoints on the vehicle clock and returns why the stream ended.
+
+    Without a fault: the trajectory, then the hold of the last point ("done").
+    With a fault: until fault.at_s + fault.observe_s (returns the fault kind),
+    or at once for "disarm". If the autopilot leaves GUIDED by itself (a
+    failsafe), returns "left GUIDED" when allow_failsafe, otherwise fails.
+    """
+    f, traj = cfg.flight, cfg.trajectory
     # Setpoint k is sent when the vehicle clock reaches t0 + k * period; after
     # the last point the final position is held (sample() clamps the time).
     period = f.setpoint_period_s
-    count = len(traj.setpoint_times(period)) + round(f.hold_s / period)
+    if fault is None:
+        count = len(traj.setpoint_times(period)) + round(f.hold_s / period)
+    else:
+        count = round((fault.at_s + fault.observe_s) / period) + 1
+    reference, sending, last_sent_ms = traj, True, None
     t0_ms = vehicle.clock.now_ms() + f.start_lead_s * 1000
     meta["t0_ms"] = t0_ms
     meta["end_ms"] = t0_ms + (traj.duration_s + f.hold_s) * 1000
-    rec.event(f"trajectory start, t0 = {t0_ms:.0f} ms vehicle time")
+    rec.event(f"trajectory start, t0 = {t0_ms:.0f} ms vehicle time", kind="t0", t0_ms=t0_ms)
     for k in range(count):
         t = k * period
         due_ms = t0_ms + t * 1000
         while (now_ms := vehicle.clock.now_ms()) < due_ms:
             vehicle.pump((due_ms - now_ms) / 1000)
         if vehicle.mode != COPTER_MODE_GUIDED:
-            raise FlightError(f"left GUIDED (mode {vehicle.mode}) at t = {t:.1f} s")
-        st = traj.sample(t)
+            if not allow_failsafe:
+                raise FlightError(f"left GUIDED (mode {vehicle.mode}) at t = {t:.1f} s")
+            rec.event(f"autopilot switched to {mode_name(vehicle.mode)} at t = {t:.1f} s, "
+                      "stream stopped", kind="left_guided", t_s=t)
+            return "left GUIDED"
+        if fault and t >= fault.at_s - 1e-9:
+            if fault.kind == "disarm":
+                sent_s = time.monotonic()
+                result = vehicle.force_disarm(f.command_ack_timeout_s)
+                rec.event(f"forced disarm at t = {t:.1f} s (COMMAND_ACK {result})", sent_s,
+                          kind="fault", fault="disarm", t_s=t)
+                return "disarm"
+            if fault.kind == "stop" and sending:
+                sending = False
+                rec.event(f"setpoints stopped at t = {t:.1f} s, heartbeat continues",
+                          kind="fault", fault="stop", t_s=t, last_sent_ms=last_sent_ms)
+            if fault.kind == "runaway" and reference is traj:
+                reference = Runaway(traj.sample(fault.at_s), fault.at_s)
+                rec.event(f"targets leave the circle on a straight line at t = {t:.1f} s",
+                          kind="fault", fault="runaway", t_s=t)
+        if not sending:
+            continue
+        st = reference.sample(t)
         lat, lon = frame.to_latlon_e7(st.pos.e, st.pos.n)
         vel_ned = (st.vel.n, st.vel.e, -st.vel.u)
         vehicle.send_position_target(now_ms, FRAME_GLOBAL_RELATIVE_ALT, type_mask, lat, lon,
                                      st.pos.u, vel_ned)
+        last_sent_ms = now_ms
         rec.setpoints.writerow([k, f"{t:.3f}", f"{due_ms:.1f}", f"{now_ms:.1f}", lat, lon,
                                 f"{st.pos.u:.4f}", *(f"{x:.4f}" for x in vel_ned),
                                 *(f"{x:.4f}" for x in st.pos)])
-    rec.event("trajectory and hold done")
+    if fault is None:
+        rec.event("trajectory and hold done")
+        return "done"
+    rec.event(f"{fault.observe_s:g} s watched after the fault")
+    return fault.kind
 
-    achieve(vehicle, lambda: vehicle.set_mode(COPTER_MODE_LAND, ack_s),
+
+def wait_disarmed(vehicle, rec, cfg):
+    vehicle.wait(lambda: not vehicle.armed, cfg.flight.land_timeout_s, "landing and disarm")
+    rec.event("disarmed", kind="disarmed")
+
+
+def land(vehicle, rec, cfg):
+    f = cfg.flight
+    # logged before the command: stage 2 tells the board's LAND from a failsafe by its time
+    rec.event("commanding LAND", kind="land")
+    achieve(vehicle, lambda: vehicle.set_mode(COPTER_MODE_LAND, f.command_ack_timeout_s),
             lambda: vehicle.mode == COPTER_MODE_LAND, "LAND", f.ready_timeout_s, f.retry_period_s)
     rec.event("LAND")
-    vehicle.wait(lambda: not vehicle.armed, f.land_timeout_s, "landing and disarm")
-    rec.event("disarmed")
+    wait_disarmed(vehicle, rec, cfg)
 
 
-def fly_variant(variant, binary, defaults, out_dir, cfg):
+def fly(vehicle, rec, type_mask, cfg, meta, expected_params):
+    """Stage 1: the whole flight."""
+    frame = prepare(vehicle, rec, cfg, meta, expected_params)
+    stream(vehicle, rec, type_mask, cfg, frame, meta)
+    land(vehicle, rec, cfg)
+
+
+def fly_variant(variant, binary, defaults, out_dir, cfg, expected_params):
     out_dir.mkdir(parents=True, exist_ok=False)
     type_mask = VARIANTS[variant]
     f = cfg.flight
-    sitl = Sitl(binary, defaults, out_dir / "sitl", cfg.sitl)
+    sitl = Sitl(binary, [defaults, *cfg.sitl.param_files], out_dir / "sitl", cfg.sitl)
     rec = Recorder(out_dir, variant)
     meta = {"variant": variant, "type_mask": type_mask,
             "coordinate_frame": FRAME_GLOBAL_RELATIVE_ALT,
             "ardupilot_tag": cfg.ardupilot.tag, "ardupilot_commit": cfg.ardupilot.commit,
             "sitl_command": sitl.command, "trajectory": asdict(cfg.trajectory),
-            "flight": asdict(f), "started_utc": dt.datetime.now(dt.UTC).isoformat(),
+            "flight": asdict(f), "params": expected_params,
+            "started_utc": dt.datetime.now(dt.UTC).isoformat(),
             "completed": False, "error": None}
     vehicle = None
     try:
@@ -205,7 +312,7 @@ def fly_variant(variant, binary, defaults, out_dir, cfg):
         vehicle.on_position = rec.position
         vehicle.on_event = rec.event
         vehicle.wait_heartbeat(f.connect_timeout_s)
-        fly(vehicle, rec, type_mask, cfg, meta)
+        fly(vehicle, rec, type_mask, cfg, meta, expected_params)
         meta["completed"] = True
     except (FlightError, SitlError, TimeoutError, OSError) as e:
         meta["error"] = f"{type(e).__name__}: {e}"
@@ -238,6 +345,11 @@ def main(argv=None):
     out = args.out or SITL_DIR / "results" / dt.datetime.now().strftime("%Y%m%d-%H%M%S")
     if any((out / v).exists() for v in args.variants):
         ap.error(f"{out} already holds results of these variants, choose another --out")
+    try:
+        expected_params = read_param_files(CONFIG.sitl.param_files)
+    except (OSError, ParmError) as e:
+        print(f"cannot read the parameter files: {e}", file=sys.stderr)
+        return 3
     if args.sitl_binary:
         binary, defaults = args.sitl_binary.resolve(), args.sitl_defaults.resolve()
     else:
@@ -249,7 +361,7 @@ def main(argv=None):
     ok = True
     for variant in args.variants:
         print(f"=== {variant}: type_mask {VARIANTS[variant]} -> {out / variant}", flush=True)
-        ok &= fly_variant(variant, binary, defaults, out / variant, CONFIG)
+        ok &= fly_variant(variant, binary, defaults, out / variant, CONFIG, expected_params)
     code = analyze.main([str(out)])
     return code if ok else 4
 

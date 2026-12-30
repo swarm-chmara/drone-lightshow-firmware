@@ -1,7 +1,7 @@
 import math
 import unittest
 
-from trajectory import CircleTrajectory
+from trajectory import CircleTrajectory, Runaway
 
 TRAJ = CircleTrajectory()
 TIMES = [i * 0.01 for i in range(6001)]  # 0..60 s, every 10 ms
@@ -85,6 +85,30 @@ class CircleTrajectoryTest(unittest.TestCase):
             CircleTrajectory(radius_m=0.0)
         with self.assertRaises(ValueError):
             TRAJ.setpoint_times(0.07)
+
+
+class RunawayTest(unittest.TestCase):
+    T = 30.0
+    RUN = Runaway(TRAJ.sample(T), T)
+
+    def test_continues_from_the_trajectory_without_a_jump(self):
+        st, ref = self.RUN.sample(self.T), TRAJ.sample(self.T)
+        self.assertEqual(st.pos, ref.pos)
+        self.assertEqual((st.vel.e, st.vel.n), (ref.vel.e, ref.vel.n))
+
+    def test_straight_line_at_cruise_speed_and_constant_altitude(self):
+        p0 = self.RUN.sample(self.T).pos
+        for dt in (0.1, 1.0, 10.0):
+            st = self.RUN.sample(self.T + dt)
+            self.assertAlmostEqual(norm(st.pos.e - p0.e, st.pos.n - p0.n), 3.0 * dt, places=9)
+            self.assertEqual(st.pos.u, p0.u)
+            self.assertAlmostEqual(norm(*st.vel), 3.0, places=9)
+            self.assertEqual(norm(*st.acc), 0.0)
+
+    def test_leaves_the_circle_along_the_tangent(self):
+        e, n, _ = self.RUN.sample(self.T + 10.0).pos  # 30 m along the tangent
+        # circle centre (10, 0), radius 10: a tangent point s metres on lies sqrt(R^2 + s^2) away
+        self.assertAlmostEqual(norm(e - 10.0, n), math.hypot(10.0, 30.0), places=9)
 
 
 if __name__ == "__main__":

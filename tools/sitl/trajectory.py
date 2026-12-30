@@ -95,3 +95,22 @@ class CircleTrajectory:
         if abs(count * period_s - self.duration_s) > 1e-9:
             raise ValueError("duration must be a whole number of periods")
         return [k * period_s for k in range(count + 1)]
+
+
+@dataclass(frozen=True)
+class Runaway:
+    """A target that leaves the trajectory on a straight line (stage 2 e).
+
+    From t_from on, the horizontal velocity of `start` (the trajectory's state
+    at t_from) is kept and the altitude is held: a choreography that flies out
+    of the allowed area at show speed. Before t_from it stays at `start`.
+    """
+
+    start: State
+    t_from: float
+
+    def sample(self, t: float) -> State:
+        dt = max(t - self.t_from, 0.0)
+        p, v = self.start.pos, self.start.vel
+        return State(Vec3(p.e + v.e * dt, p.n + v.n * dt, p.u),
+                     Vec3(v.e, v.n, 0.0), Vec3(0.0, 0.0, 0.0))
