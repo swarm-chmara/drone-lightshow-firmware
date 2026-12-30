@@ -1,9 +1,12 @@
 #!/usr/bin/env bash
-# run.sh - stage 1 SITL test in one command: venv with pinned packages, unit
-# tests, the pinned ArduCopter SITL (downloaded outside the repository), both
-# flights and the analysis. Arguments go to fly.py, e.g. --variants posvel.
+# run.sh - SITL tests in one command: venv with pinned packages, unit tests,
+# the pinned ArduCopter SITL (downloaded outside the repository), the flights
+# and the analysis.
+#   run.sh [ARGS]            stage 1, trajectory tracking: ARGS go to fly.py
+#   run.sh failsafe [ARGS]   stage 2, failures: ARGS go to failsafe.py
 # Exit code: 0 criterion met, 1 criterion not met, 2 wrong arguments,
-# 3 setup failed (venv, packages, unit tests, SITL download), 4 a flight failed.
+# 3 setup failed (venv, packages, unit tests, SITL download, parameter files),
+# 4 a flight or run failed.
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -22,4 +25,9 @@ if [[ ! -f "$stamp" || "$(cat "$stamp")" != "$want" ]]; then
 fi
 
 "$venv/bin/python" -m unittest discover -q -s "$here/tests" -t "$here" || exit 3
-exec "$venv/bin/python" "$here/fly.py" "$@"
+script=fly.py
+if [[ "${1:-}" == "failsafe" ]]; then
+    script=failsafe.py
+    shift
+fi
+exec "$venv/bin/python" "$here/$script" "$@"
