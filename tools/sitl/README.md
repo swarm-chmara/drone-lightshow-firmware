@@ -25,7 +25,7 @@ arguments, 3 the setup failed (venv, packages, unit tests or SITL download; the
 message says which), 4 a flight failed (reason in `meta.json` and `sitl.log`
 of that variant).
 
-Unit tests (also run by `run.sh` before flying):
+Unit tests (also run by `run.sh` before flying and by the `sitl-tools` CI job):
 
 ```sh
 tools/sitl/.venv/bin/python -m unittest discover -s tools/sitl/tests -t tools/sitl
@@ -85,10 +85,12 @@ tools/sitl/run.sh --sitl-binary ../ardupilot/build/sitl/bin/arducopter \
 
 For each variant a fresh SITL starts in its own directory (EEPROM, DataFlash
 logs), with `--model + --defaults copter.parm` as `sim_vehicle.py -f quad`
-does, at ArduPilot's default SITL location (CMAC, Australia). Then `fly.py`:
+does, at ArduPilot's default SITL location (CMAC, Australia; kept until the
+flying site is known). Then `fly.py`:
 
-1. connects to TCP 5760 as sysid 245, compid 191 (onboard computer) and sends
-   a heartbeat every second from the same loop that streams the setpoints;
+1. connects to TCP 5760 as sysid 245, compid 191 (onboard computer, the
+   identity the drone board will use too) and sends a heartbeat every second
+   from the same loop that streams the setpoints;
 2. checks the version and asks for `GLOBAL_POSITION_INT` at 50 Hz;
 3. waits for the end of the autopilot boot, then sets GUIDED and arms,
    retrying until the copter is ready (about 45 s after start, when the EKF
@@ -116,13 +118,20 @@ so speed and acceleration start and end at zero). Altitude is
 10 m + 2 m · sin(angle on the circle). Peak values: speed 3.06 m/s (0.6 m/s
 vertically), acceleration 1.17 m/s².
 
+The 5 s ramps keep the acceleration well below the 2.5 m/s² that GUIDED
+allows (`WP_ACC`, applied in `ModeGuided::pva_control_start`). Shorter ramps
+fail: with `posvel`, ramps of 1 s and 2 s (peaks 5.6 and 2.8 m/s²) gave
+2.02 m and 1.21 m, as the copter lagged at the start and overshot the stop.
+A 10 s ramp gave the same 0.58 m as 5 s (2026-12-30, by changing `ramp_s`).
+
 ## How the error is measured
 
 For each `GLOBAL_POSITION_INT` sample the reference is evaluated at the same
 vehicle time: `t = time_boot_ms − t0`, where `t0` is the vehicle time of the
 first setpoint. The error is the 3D distance between the reported position
 and the reference. Window: `t0` to the end of the hold, 63 s, about 3150
-samples.
+samples. The hold counts because an overshoot at the stop matters in a show
+(see the short ramps above).
 
 - The script sends setpoint k when its estimate of the vehicle clock reaches
   `t0 + k · 100 ms`. The estimate comes from the `time_boot_ms` of incoming
@@ -206,9 +215,22 @@ Samples: 3150 per variant, largest gap 20 ms. Setpoints at most 1.9 ms late.
 - **Parameter names changed in 4.7.** For example `WPNAV_SPEED` → `WP_SPD`
   (m/s) and `SYSID_MYGCS` → `MAV_GCS_SYSID` (default 255; `MAV_GCS_SYSID_HI`
   can extend it to a range of sysids).
+- **The MAVLink identity decides the GCS failsafe.** In 4.7.3 only heartbeats
+  from `MAV_GCS_SYSID` keep the GCS failsafe from triggering, and only that
+  sysid may send RC override and manual control
+  (`GCS_MAVLINK::handle_heartbeat`, `handle_rc_channels_override`,
+  `handle_manual_control`). The failsafe starts counting after the first such
+  heartbeat (`Copter::failsafe_gcs_check`). Stage 2 sets it to 245, so a
+  ground station with sysid 255 can neither hide a dead drone board nor use
+  RC override.
 - On the SpeedyBee F405 AIO, SERIAL1 is wired to the Wi-Fi module and cannot
   be used. SERIAL4 (UART4) is free for a MAVLink link to our board. Source:
   the board's README in the ArduPilot repository.
+- **The SITL location does not change the result.** A run at 51.11 N,
+  17.03 E (2026-12-30, by changing `home`) gave errors within 1 cm of CMAC
+  (`posvel` 0.574 m, `pos` 3.888 m).
+  Set `home` to the flying site once it is known, so that a polygon fence
+  (stage 2 e) and the show origin (stage 7) are tested with real coordinates.
 
 ## Files
 

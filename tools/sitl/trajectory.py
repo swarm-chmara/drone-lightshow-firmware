@@ -50,9 +50,10 @@ class CircleTrajectory:
     duration_s: float = 60.0
     alt_base_m: float = 10.0
     alt_amplitude_m: float = 2.0
-    # ASSUMPTION: "gentle start and end" = 5 s ramps. Peak tangential
-    # acceleration is 1.875 * speed / ramp = 1.1 m/s^2, below the default
-    # WP_ACC of 2.5 m/s^2 (WPNAV_ACCELERATION_MS, AC_WPNav.h, Copter-4.7.3).
+    # "Gentle start and end" = 5 s ramps (decided on 2026-12-30). Peak
+    # tangential acceleration is 1.875 * speed / ramp = 1.1 m/s^2, below the
+    # default WP_ACC of 2.5 m/s^2 (WPNAV_ACCELERATION_MS, AC_WPNav.h,
+    # Copter-4.7.3) that limits GUIDED (ModeGuided::pva_control_start).
     ramp_s: float = 5.0
 
     def __post_init__(self):

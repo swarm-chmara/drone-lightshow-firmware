@@ -1,8 +1,9 @@
 """Settings for tools/sitl: pinned ArduPilot build, SITL launch and thresholds.
 
 All values live here so that a run can be reproduced and every threshold is
-reviewed in one place. Values taken from a document cite it; values chosen
-without a source are marked ASSUMPTION and may change after review.
+reviewed in one place. Values taken from a document cite it; values decided
+in review give the date; values chosen without a source are marked ASSUMPTION
+and may change after review.
 """
 
 from dataclasses import dataclass, field
@@ -71,7 +72,8 @@ class SitlSettings:
     # SITL time runs at the rate of the local clock; it only follows slow drift.
     speedup: int = 1
     instance: int = 0  # TCP port 5760 + 10 * instance
-    # ArduPilot's default SITL location "CMAC" (Tools/autotest/locations.txt).
+    # ArduPilot's default SITL location "CMAC" (Tools/autotest/locations.txt),
+    # kept until the flying site is known (decided on 2026-12-30).
     home: str = "-35.363261,149.165230,584,353"
 
     @property
@@ -84,9 +86,10 @@ class FlightSettings:
     # Stage 1 task: take off to 10 m, one setpoint every 100 ms.
     takeoff_alt_m: float = 10.0
     setpoint_period_s: float = 0.1
-    # ASSUMPTION: our MAVLink identity. Not 255, so that a ground station with
-    # the default sysid 255 can be told apart (stage 2). 191 is
-    # MAV_COMP_ID_ONBOARD_COMPUTER: the ESP32 board plays that role later.
+    # Our MAVLink identity, also for the ESP32 board (decided on 2026-12-30).
+    # Not 255, so that a ground station with the default sysid 255 can be told
+    # apart: stage 2 sets MAV_GCS_SYSID to this sysid. 191 is
+    # MAV_COMP_ID_ONBOARD_COMPUTER, the role of the ESP32 board.
     sysid: int = 245
     compid: int = 191
     heartbeat_period_s: float = 1.0
@@ -105,8 +108,9 @@ class FlightSettings:
     settle_s: float = 3.0
     # ASSUMPTION: first setpoint this far in the future, so it is never late.
     start_lead_s: float = 0.5
-    # ASSUMPTION: after the last point the final setpoint is held this long and
-    # the error is still counted: overshoot at the stop matters for a show.
+    # Decided on 2026-12-30: after the last point the final setpoint is held
+    # this long and the error is still counted: overshoot at the stop matters
+    # for a show.
     hold_s: float = 3.0
 
 
